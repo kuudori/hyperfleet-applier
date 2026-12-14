@@ -20,6 +20,7 @@ import (
 	"github.com/openshift-hyperfleet/hyperfleet-applier/internal/controllers/util"
 	"github.com/openshift-hyperfleet/hyperfleet-applier/internal/reconciler"
 	"github.com/openshift-hyperfleet/hyperfleet-applier/pkg/desire"
+	desireclient "github.com/openshift-hyperfleet/hyperfleet-applier/pkg/desire/client"
 )
 
 // fieldManager is the single global SSA field manager for the applier,
@@ -49,6 +50,7 @@ type ApplyReconciler struct {
 	status            statusWriter
 	dyn               dynamic.Interface
 	mapper            meta.RESTMapper
+	client            *desireclient.Client
 	managementCluster string
 	applyTimeout      time.Duration
 }
@@ -60,9 +62,9 @@ func New(
 	status statusWriter,
 	dyn dynamic.Interface,
 	mapper meta.RESTMapper,
-	managementCluster string,
-) *ApplyReconciler {
-	return &ApplyReconciler{
+	managementCluster string, client ...*desireclient.Client) *ApplyReconciler {
+
+	applyReconciler := &ApplyReconciler{
 		spec:              spec,
 		status:            status,
 		dyn:               dyn,
@@ -70,6 +72,11 @@ func New(
 		managementCluster: managementCluster,
 		applyTimeout:      applyTimeout,
 	}
+	if len(client) > 0 {
+		applyReconciler.client = client[0]
+	}
+
+	return applyReconciler
 }
 
 // RunOnce lists every ApplyDesire in the partition and reconciles each.
@@ -78,9 +85,9 @@ func New(
 // cancellation aborts immediately and is not written as status.
 // The caller owns the poll loop; RunOnce is one pass.
 func (r *ApplyReconciler) RunOnce(ctx context.Context) error {
-	desires, err := r.spec.ListApplyDesires(ctx, r.managementCluster)
+	desires, err := r.listDesires(ctx)
 	if err != nil {
-		return fmt.Errorf("apply: list apply desires for management cluster %q: %w", r.managementCluster, err)
+		return err
 	}
 
 	var errs []error
@@ -110,7 +117,42 @@ func (r *ApplyReconciler) RunOnce(ctx context.Context) error {
 			errs = append(errs, reconcileErr)
 		}
 	}
+
 	return errors.Join(errs...)
+}
+
+// listDesires returns every ApplyDesire currently listed for the partition,
+// from whichever source this reconciler is bound to: the desire store
+// gateway (one ListReferences call plus one GetApplyDesire per reference)
+// when the client is set, or the SpecStore otherwise. A failure partway
+// through the gateway path aborts the whole list rather than skipping a
+// reference: RunOnce must see either the complete set or none of it, or a
+// desire that failed to fetch would be silently skipped this pass.
+func (r *ApplyReconciler) listDesires(ctx context.Context) ([]desire.ApplyDesire, error) {
+	if r.client == nil {
+		desires, err := r.spec.ListApplyDesires(ctx, r.managementCluster)
+		if err != nil {
+			return nil, fmt.Errorf("apply: list apply desires for management cluster %q: %w", r.managementCluster, err)
+		}
+		return desires, nil
+	}
+
+	references, err := r.client.ListReferences(ctx, desire.TypeApply)
+	if err != nil {
+		return nil, fmt.Errorf("apply: list references for partition %q: %w", r.managementCluster, err)
+	}
+	desires := make([]desire.ApplyDesire, 0, len(references))
+	for _, ref := range references {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("apply: reconcile aborted for partition %q: %w", r.managementCluster, ctxErr)
+		}
+		d, err := r.client.GetApplyDesire(ctx, ref.Identity)
+		if err != nil {
+			return nil, fmt.Errorf("apply: get apply desire for partition %q: %w", r.managementCluster, err)
+		}
+		desires = append(desires, d)
+	}
+	return desires, nil
 }
 
 // reconcileOne parses d, resolves its target, applies it via SSA, and writes
@@ -134,7 +176,16 @@ func (r *ApplyReconciler) reconcileOne(ctx context.Context, d desire.ApplyDesire
 		return nil
 	}
 
-	if _, err := r.status.UpdateApplyDesireStatus(ctx, d.Identity, newStatus, d.Version); err != nil {
+	// The status write goes to the same backend the record was read from:
+	// the gateway client when enabled, the Redis StatusStore otherwise.
+	// Both enforce the Version CAS and surface ErrVersionConflict, so the
+	// benign-race handling below is shared.
+	if r.client != nil {
+		err = r.client.WriteApplyStatus(ctx, d.Identity, newStatus, d.Version)
+	} else {
+		_, err = r.status.UpdateApplyDesireStatus(ctx, d.Identity, newStatus, d.Version)
+	}
+	if err != nil {
 		if errors.Is(err, desire.ErrVersionConflict) {
 			// Benign race; the next poll retries with the fresh version.
 			slog.DebugContext(ctx, "apply: status write lost a version race, will retry next pass",
@@ -185,20 +236,6 @@ func (r *ApplyReconciler) applyToCluster(ctx context.Context, d desire.ApplyDesi
 	var resourceClient dynamic.ResourceInterface = ri
 	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
 		resourceClient = ri.Namespace(d.Identity.Namespace)
-	}
-
-	// Re-check the desire still exists immediately before applying, to shrink
-	// the race window against a concurrent DeleteDesire removing it from the
-	// SpecStore after this desire was listed
-	if _, err := r.spec.GetApplyDesire(ctx, d.Identity); err != nil {
-		if errors.Is(err, desire.ErrNotFound) {
-			return desire.Status{}, fmt.Errorf(
-				"apply: desire %s deleted before apply: %w", util.DescribeIdentity(d.Identity), err,
-			)
-		}
-		return desire.Status{}, fmt.Errorf(
-			"apply: verify desire %s still exists: %w", util.DescribeIdentity(d.Identity), err,
-		)
 	}
 
 	if err := ctx.Err(); err != nil {

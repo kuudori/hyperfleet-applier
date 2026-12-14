@@ -22,6 +22,7 @@ import (
 	"github.com/openshift-hyperfleet/hyperfleet-applier/internal/controllers/util"
 	"github.com/openshift-hyperfleet/hyperfleet-applier/internal/reconciler"
 	"github.com/openshift-hyperfleet/hyperfleet-applier/pkg/desire"
+	desireclient "github.com/openshift-hyperfleet/hyperfleet-applier/pkg/desire/client"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
@@ -51,6 +52,7 @@ type DeleteReconciler struct {
 	status            statusWriter
 	dyn               dynamic.Interface
 	mapper            meta.RESTMapper
+	client            *desireclient.Client
 	managementCluster string
 	timeout           time.Duration
 }
@@ -61,9 +63,8 @@ func New(
 	status statusWriter,
 	dyn dynamic.Interface,
 	mapper meta.RESTMapper,
-	managementCluster string,
-) *DeleteReconciler {
-	return &DeleteReconciler{
+	managementCluster string, client ...*desireclient.Client) *DeleteReconciler {
+	deleteReconciler := &DeleteReconciler{
 		spec:              spec,
 		status:            status,
 		dyn:               dyn,
@@ -71,6 +72,11 @@ func New(
 		managementCluster: managementCluster,
 		timeout:           deleteTimeout,
 	}
+	if len(client) > 0 {
+		deleteReconciler.client = client[0]
+	}
+
+	return deleteReconciler
 }
 
 // RunOnce lists every DeleteDesire in the partition and reconciles each.
@@ -84,9 +90,9 @@ func New(
 // and is returned without being recorded on any desire's status.
 // The caller owns the poll loop; RunOnce is one pass.
 func (r *DeleteReconciler) RunOnce(ctx context.Context) error {
-	desires, err := r.spec.ListDeleteDesires(ctx, r.managementCluster)
+	desires, err := r.listDesires(ctx)
 	if err != nil {
-		return fmt.Errorf("delete: list desires for partition %q: %w", r.managementCluster, err)
+		return err
 	}
 
 	var errs []error
@@ -110,7 +116,42 @@ func (r *DeleteReconciler) RunOnce(ctx context.Context) error {
 			errs = append(errs, reconcileErr)
 		}
 	}
+
 	return errors.Join(errs...)
+}
+
+// listDesires returns every DeleteDesire currently listed for the partition,
+// from whichever source this reconciler is bound to: the desire store
+// gateway (one ListReferences call plus one GetDeleteDesire per reference)
+// when the client is set, or the SpecStore otherwise. A failure partway
+// through the gateway path aborts the whole list rather than skipping a
+// reference: RunOnce must see either the complete set or none of it, or a
+// desire that failed to fetch would be silently skipped this pass.
+func (r *DeleteReconciler) listDesires(ctx context.Context) ([]desire.DeleteDesire, error) {
+	if r.client == nil {
+		desires, err := r.spec.ListDeleteDesires(ctx, r.managementCluster)
+		if err != nil {
+			return nil, fmt.Errorf("delete: list desires for partition %q: %w", r.managementCluster, err)
+		}
+		return desires, nil
+	}
+
+	references, err := r.client.ListReferences(ctx, desire.TypeDelete)
+	if err != nil {
+		return nil, fmt.Errorf("delete: list references for partition %q: %w", r.managementCluster, err)
+	}
+	desires := make([]desire.DeleteDesire, 0, len(references))
+	for _, ref := range references {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("delete: reconcile aborted for partition %q: %w", r.managementCluster, ctxErr)
+		}
+		d, err := r.client.GetDeleteDesire(ctx, ref.Identity)
+		if err != nil {
+			return nil, fmt.Errorf("delete: get delete desire for partition %q: %w", r.managementCluster, err)
+		}
+		desires = append(desires, d)
+	}
+	return desires, nil
 }
 
 // reconcileOne deletes a resource from the cluster and writes the resulting
@@ -129,28 +170,10 @@ func (r *DeleteReconciler) reconcileOne(ctx context.Context, d desire.DeleteDesi
 	if err != nil {
 		newStatus = preCheckFailed(d.Status, d.Generation, err.Error())
 	} else {
-		// Re-check the desire hasn't already succeeded before deleting, to
-		// shrink the race window against a concurrent update completing the
-		// deletion before this pass executes.
-		dd, err := r.spec.GetDeleteDesire(ctx, d.Identity)
+		newStatus, err = r.executeDelete(ctx, client, d)
 		if err != nil {
-			return fmt.Errorf(
-				"delete: re-check desire %s: %w", util.DescribeIdentity(d.Identity), err,
-			)
-		}
-		if desire.IsDeleted(dd.Status) {
-			// Already completed: restamp ObservedGeneration so a legacy record
-			// does not stay stale forever
-			newStatus = deleted(dd.Status, dd.Generation)
-			baseStatus = dd.Status
-			version = dd.Version
-		} else {
-			// Step 2: Execute the actual delete operation (GET → DELETE → GET)
-			newStatus, err = r.executeDelete(ctx, client, d)
-			if err != nil {
-				// Context cancellation - abort without writing status.
-				return err
-			}
+			// Context cancellation - abort without writing status.
+			return err
 		}
 	}
 	// Step 3: Check to see if newStatus and old status are equal
@@ -158,9 +181,19 @@ func (r *DeleteReconciler) reconcileOne(ctx context.Context, d desire.DeleteDesi
 		return nil
 	}
 
-	// Step 4: Update DeleteDesire status with newStatus - will abort if context is canceled
-	if _, err := r.status.UpdateDeleteDesireStatus(ctx, d.Identity, newStatus, version); err != nil {
-		if errors.Is(err, desire.ErrVersionConflict) {
+	// Step 4: Update DeleteDesire status with newStatus - will abort if context is canceled.
+	// The status write goes to the same backend the record was read from:
+	// the gateway client when enabled, the Redis StatusStore otherwise.
+	// Both enforce the Version CAS and surface ErrVersionConflict, so the
+	// benign-race handling below is shared.
+	var writeErr error
+	if r.client != nil {
+		writeErr = r.client.WriteDeleteStatus(ctx, d.Identity, newStatus, version)
+	} else {
+		_, writeErr = r.status.UpdateDeleteDesireStatus(ctx, d.Identity, newStatus, version)
+	}
+	if writeErr != nil {
+		if errors.Is(writeErr, desire.ErrVersionConflict) {
 			slog.DebugContext(ctx, "delete: status write lost a version race, will retry next pass",
 				"identity", d.Identity,
 			)
@@ -170,7 +203,7 @@ func (r *DeleteReconciler) reconcileOne(ctx context.Context, d desire.DeleteDesi
 			// Context canceled during status write - abort
 			return ctx.Err()
 		}
-		return fmt.Errorf("delete: write status for %s: %w", util.DescribeIdentity(d.Identity), err)
+		return fmt.Errorf("delete: write status for %s: %w", util.DescribeIdentity(d.Identity), writeErr)
 	}
 	return nil
 }
